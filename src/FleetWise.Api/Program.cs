@@ -1,5 +1,8 @@
 using System.ClientModel;
+using System.Threading.RateLimiting;
 using Azure.Identity;
+using Microsoft.AspNetCore.HttpOverrides;
+using Microsoft.AspNetCore.RateLimiting;
 using FleetWise.Api.Plugins;
 using FleetWise.Api.Services;
 using FleetWise.Infrastructure.Data;
@@ -178,8 +181,36 @@ builder.Services.AddScoped(serviceProvider =>
     return kernel;
 });
 
-// Chat orchestration -- manages conversation history and function call tracking
+// Chat orchestration -- manages conversation history and function call tracking.
+// Conversation histories live in IMemoryCache with sliding expiration so
+// abandoned conversations don't accumulate for the app lifetime.
+builder.Services.AddMemoryCache();
 builder.Services.AddScoped<IChatOrchestrationService, ChatOrchestrationService>();
+
+// Render terminates TLS at its proxy, so the client IP arrives in
+// X-Forwarded-For. Without this the rate limiter would partition every
+// request under the proxy's address instead of per client.
+builder.Services.Configure<ForwardedHeadersOptions>(options =>
+{
+    options.ForwardedHeaders = ForwardedHeaders.XForwardedFor | ForwardedHeaders.XForwardedProto;
+    options.KnownNetworks.Clear();
+    options.KnownProxies.Clear();
+});
+
+// Rate limiting -- the chat endpoints proxy to a paid LLM API and are publicly
+// reachable (CORS only gates browsers, not curl). Fixed window per client IP.
+builder.Services.AddRateLimiter(options =>
+{
+    options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddPolicy("chat", httpContext =>
+        RateLimitPartition.GetFixedWindowLimiter(
+            httpContext.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+            _ => new FixedWindowRateLimiterOptions
+            {
+                PermitLimit = 15,
+                Window = TimeSpan.FromMinutes(1)
+            }));
+});
 
 builder.Logging.AddConsole();
 
@@ -207,8 +238,7 @@ builder.Services.AddCors(options =>
     options.AddPolicy("AllowFrontend", policy =>
         policy.WithOrigins(allowedOrigins)
             .AllowAnyHeader()
-            .AllowAnyMethod()
-            .AllowCredentials());
+            .AllowAnyMethod());
 });
 
 var app = builder.Build();
@@ -250,7 +280,13 @@ if (app.Environment.IsDevelopment())
     });
 }
 
+app.UseForwardedHeaders();
 app.UseCors("AllowFrontend");
+app.UseRateLimiter();
+
+// Lightweight liveness probe for the Render health check -- no DB round-trip.
+app.MapGet("/healthz", () => Results.Ok());
+
 app.MapControllers();
 
 await app.RunAsync();

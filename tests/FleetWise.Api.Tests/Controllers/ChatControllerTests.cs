@@ -31,16 +31,25 @@ public class ChatControllerTests
         return controller;
     }
 
-    private static async IAsyncEnumerable<string> CreateAsyncStringStream(params string[] chunks)
+    private static async IAsyncEnumerable<ChatStreamEvent> CreateAsyncTextEventStream(params string[] chunks)
     {
         foreach (var chunk in chunks)
         {
-            yield return chunk;
+            yield return new ChatStreamEvent(Text: chunk);
             await Task.Yield();
         }
     }
 
-    private static async IAsyncEnumerable<string> CreateEmptyAsyncStringStream()
+    private static async IAsyncEnumerable<ChatStreamEvent> CreateAsyncEventStream(params ChatStreamEvent[] events)
+    {
+        foreach (var streamEvent in events)
+        {
+            yield return streamEvent;
+            await Task.Yield();
+        }
+    }
+
+    private static async IAsyncEnumerable<ChatStreamEvent> CreateEmptyAsyncEventStream()
     {
         await Task.Yield();
         yield break;
@@ -92,7 +101,7 @@ public class ChatControllerTests
         // Setup
         _mockChatOrchestrationService
             .Setup(s => s.StreamMessageAsync(It.IsAny<ChatRequest>(), It.IsAny<CancellationToken>()))
-            .Returns(CreateAsyncStringStream("Hello", " World"));
+            .Returns(CreateAsyncTextEventStream("Hello", " World"));
 
         var chatControllerWithMockedService = WithHttpContext(CreateChatControllerWithMockedService());
         var chatRequest = new ChatRequest { Message = "Hi" };
@@ -117,7 +126,7 @@ public class ChatControllerTests
         const string multilineChunk = "Public Works:\n| Asset | Year |\n|---|---|\n| V-1 | 2020 |";
         _mockChatOrchestrationService
             .Setup(s => s.StreamMessageAsync(It.IsAny<ChatRequest>(), It.IsAny<CancellationToken>()))
-            .Returns(CreateAsyncStringStream(multilineChunk));
+            .Returns(CreateAsyncTextEventStream(multilineChunk));
 
         var chatControllerWithMockedService = WithHttpContext(CreateChatControllerWithMockedService());
         var chatRequest = new ChatRequest { Message = "Hi" };
@@ -143,7 +152,7 @@ public class ChatControllerTests
         // only via the newline replace, leaving the backslash untouched.
         _mockChatOrchestrationService
             .Setup(s => s.StreamMessageAsync(It.IsAny<ChatRequest>(), It.IsAny<CancellationToken>()))
-            .Returns(CreateAsyncStringStream("path: C:\\temp"));
+            .Returns(CreateAsyncTextEventStream("path: C:\\temp"));
 
         var chatControllerWithMockedService = WithHttpContext(CreateChatControllerWithMockedService());
         var chatRequest = new ChatRequest { Message = "Hi" };
@@ -157,12 +166,57 @@ public class ChatControllerTests
     }
 
     [Fact]
+    public async Task Stream_WhenFunctionsUsedEventReceived_WritesNamedSseEventWithJsonArray()
+    {
+        // Setup -- the service ends a turn with a functions-used metadata event;
+        // the controller must emit it as a named SSE event so the client's
+        // default `message` handler (plain text chunks) never sees it.
+        _mockChatOrchestrationService
+            .Setup(s => s.StreamMessageAsync(It.IsAny<ChatRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(CreateAsyncEventStream(
+                new ChatStreamEvent(Text: "The fleet has 35 vehicles."),
+                new ChatStreamEvent(FunctionsUsed: ["get_fleet_summary", "search_vehicles"])));
+
+        var chatControllerWithMockedService = WithHttpContext(CreateChatControllerWithMockedService());
+        var chatRequest = new ChatRequest { Message = "How many vehicles?" };
+
+        // Act
+        await chatControllerWithMockedService.Stream(chatRequest, CancellationToken.None);
+
+        // Result -- text frame first, then the named functions event, then [DONE]
+        var responseBody = await ReadResponseBody(chatControllerWithMockedService.Response);
+        responseBody.Should().Contain("data: The fleet has 35 vehicles.\n\n");
+        responseBody.Should().Contain("event: functions\ndata: [\"get_fleet_summary\",\"search_vehicles\"]\n\n");
+        responseBody.Should().EndWith("data: [DONE]\n\n");
+    }
+
+    [Fact]
+    public async Task Stream_WhenEventHasNeitherTextNorFunctions_WritesNothingForThatEvent()
+    {
+        // Setup -- an empty event (no text, no functions) must not produce an
+        // empty SSE frame the client would render as a blank chunk.
+        _mockChatOrchestrationService
+            .Setup(s => s.StreamMessageAsync(It.IsAny<ChatRequest>(), It.IsAny<CancellationToken>()))
+            .Returns(CreateAsyncEventStream(new ChatStreamEvent()));
+
+        var chatControllerWithMockedService = WithHttpContext(CreateChatControllerWithMockedService());
+        var chatRequest = new ChatRequest { Message = "Hi" };
+
+        // Act
+        await chatControllerWithMockedService.Stream(chatRequest, CancellationToken.None);
+
+        // Result
+        var responseBody = await ReadResponseBody(chatControllerWithMockedService.Response);
+        responseBody.Should().Be("data: [DONE]\n\n");
+    }
+
+    [Fact]
     public async Task Stream_WhenStreamCompletes_WritesDoneMarker()
     {
         // Setup
         _mockChatOrchestrationService
             .Setup(s => s.StreamMessageAsync(It.IsAny<ChatRequest>(), It.IsAny<CancellationToken>()))
-            .Returns(CreateAsyncStringStream("Hello"));
+            .Returns(CreateAsyncTextEventStream("Hello"));
 
         var chatControllerWithMockedService = WithHttpContext(CreateChatControllerWithMockedService());
         var chatRequest = new ChatRequest { Message = "Hi" };
@@ -181,7 +235,7 @@ public class ChatControllerTests
         // Setup
         _mockChatOrchestrationService
             .Setup(s => s.StreamMessageAsync(It.IsAny<ChatRequest>(), It.IsAny<CancellationToken>()))
-            .Returns(CreateEmptyAsyncStringStream());
+            .Returns(CreateEmptyAsyncEventStream());
 
         var chatControllerWithMockedService = WithHttpContext(CreateChatControllerWithMockedService());
         var chatRequest = new ChatRequest { Message = "Hi" };
@@ -202,7 +256,7 @@ public class ChatControllerTests
         // Setup
         _mockChatOrchestrationService
             .Setup(s => s.StreamMessageAsync(It.IsAny<ChatRequest>(), It.IsAny<CancellationToken>()))
-            .Returns(CreateEmptyAsyncStringStream());
+            .Returns(CreateEmptyAsyncEventStream());
 
         var chatControllerWithMockedService = WithHttpContext(CreateChatControllerWithMockedService());
         var chatRequest = new ChatRequest { Message = "Hi" };

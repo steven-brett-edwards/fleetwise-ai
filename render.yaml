@@ -34,7 +34,7 @@ services:
     region: oregon
     dockerfilePath: ./src/FleetWise.Api/Dockerfile
     dockerContext: .
-    healthCheckPath: /api/vehicles
+    healthCheckPath: /healthz
     envVars:
       - key: ASPNETCORE_ENVIRONMENT
         value: Production

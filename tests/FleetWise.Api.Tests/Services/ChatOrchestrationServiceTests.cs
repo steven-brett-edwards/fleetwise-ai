@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using FleetWise.Api.Models;
 using FleetWise.Api.Services;
 using FluentAssertions;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.SemanticKernel;
@@ -12,13 +13,14 @@ namespace FleetWise.Api.Tests.Services;
 
 /// <summary>
 /// Tests for ChatOrchestrationService constructed with a real Kernel that has a mocked
-/// IChatCompletionService -- the same way DI builds it in production.
-/// Each test uses a unique ConversationId because the service stores conversation state
-/// in a static ConcurrentDictionary that persists across tests.
+/// IChatCompletionService and a real MemoryCache -- the same way DI builds it in
+/// production. Each test uses a unique ConversationId so conversations sharing the
+/// per-fixture cache never collide.
 /// </summary>
 public class ChatOrchestrationServiceTests
 {
     private readonly Mock<IChatCompletionService> _mockChatCompletionService = new();
+    private readonly IMemoryCache _conversationCache = new MemoryCache(new MemoryCacheOptions());
     private readonly Mock<ILogger<ChatOrchestrationService>> _mockLogger = new();
 
     private ChatOrchestrationService CreateOrchestrationServiceWithMockedLlm()
@@ -26,7 +28,7 @@ public class ChatOrchestrationServiceTests
         var kernelBuilder = Kernel.CreateBuilder();
         kernelBuilder.Services.AddSingleton(_mockChatCompletionService.Object);
         var kernelWithMockedLlm = kernelBuilder.Build();
-        return new ChatOrchestrationService(kernelWithMockedLlm, _mockLogger.Object);
+        return new ChatOrchestrationService(kernelWithMockedLlm, _conversationCache, _mockLogger.Object);
     }
 
     private void SetupMockLlmToReturn(string? content)
@@ -209,7 +211,8 @@ public class ChatOrchestrationServiceTests
             "DocumentSearch",
             new[] { KernelFunctionFactory.CreateFromMethod(() => "stub", "search_fleet_documentation") });
 
-        var serviceWithDocSearch = new ChatOrchestrationService(kernelWithDocSearch, _mockLogger.Object);
+        var serviceWithDocSearch = new ChatOrchestrationService(
+            kernelWithDocSearch, _conversationCache, _mockLogger.Object);
 
         await serviceWithDocSearch.ProcessMessageAsync(new ChatRequest
         {
@@ -358,6 +361,137 @@ public class ChatOrchestrationServiceTests
         chatResponse.FunctionsUsed.Should().BeEmpty();
     }
 
+    [Fact]
+    public async Task ProcessMessageAsync_WhenSecondTurnCallsNoFunctions_DoesNotReportFirstTurnsFunctions()
+    {
+        // Setup -- the mocked LLM adds a function call to history on the first
+        // call only (mirroring SK's tool-call loop); the second turn is plain text.
+        var llmCallCount = 0;
+        _mockChatCompletionService
+            .Setup(s => s.GetChatMessageContentsAsync(
+                It.IsAny<ChatHistory>(),
+                It.IsAny<PromptExecutionSettings>(),
+                It.IsAny<Kernel>(),
+                It.IsAny<CancellationToken>()))
+            .Callback<ChatHistory, PromptExecutionSettings, Kernel, CancellationToken>(
+                (history, _, _, _) =>
+                {
+                    llmCallCount++;
+                    if (llmCallCount == 1)
+                    {
+                        var functionCallItems = new ChatMessageContentItemCollection
+                        {
+                            new FunctionCallContent("get_fleet_summary")
+                        };
+                        history.Add(new ChatMessageContent(AuthorRole.Assistant, functionCallItems));
+                    }
+                })
+            .ReturnsAsync(
+            [
+                new(AuthorRole.Assistant, "Response")
+            ]);
+
+        var orchestrationServiceWithMockedLlm = CreateOrchestrationServiceWithMockedLlm();
+        var sharedConversationId = Guid.NewGuid().ToString();
+
+        // Act
+        var firstTurnResponse = await orchestrationServiceWithMockedLlm.ProcessMessageAsync(
+            new ChatRequest { Message = "How many vehicles?", ConversationId = sharedConversationId });
+        var secondTurnResponse = await orchestrationServiceWithMockedLlm.ProcessMessageAsync(
+            new ChatRequest { Message = "Thanks!", ConversationId = sharedConversationId });
+
+        // Result -- FunctionsUsed reflects the current turn only, not the whole conversation
+        firstTurnResponse.FunctionsUsed.Should().Contain("get_fleet_summary");
+        secondTurnResponse.FunctionsUsed.Should().BeEmpty();
+    }
+
+    // ── Conversation history bounds ─────────────────────────────────
+
+    [Fact]
+    public async Task ProcessMessageAsync_WhenConversationExceedsHistoryCap_TrimsOldestMessagesButKeepsSystemPrompt()
+    {
+        // Setup -- record the history size the LLM sees on every call
+        var historyCountsAtEachLlmCall = new List<int>();
+        ChatHistory? capturedChatHistory = null;
+        _mockChatCompletionService
+            .Setup(s => s.GetChatMessageContentsAsync(
+                It.IsAny<ChatHistory>(),
+                It.IsAny<PromptExecutionSettings>(),
+                It.IsAny<Kernel>(),
+                It.IsAny<CancellationToken>()))
+            .Callback<ChatHistory, PromptExecutionSettings, Kernel, CancellationToken>(
+                (history, _, _, _) =>
+                {
+                    historyCountsAtEachLlmCall.Add(history.Count);
+                    capturedChatHistory = history;
+                })
+            .ReturnsAsync(
+            [
+                new(AuthorRole.Assistant, "Response")
+            ]);
+
+        var orchestrationServiceWithMockedLlm = CreateOrchestrationServiceWithMockedLlm();
+        var sharedConversationId = Guid.NewGuid().ToString();
+
+        // Act -- 30 turns at 2 messages each would reach 61 messages without trimming
+        for (var turn = 0; turn < 30; turn++)
+        {
+            await orchestrationServiceWithMockedLlm.ProcessMessageAsync(
+                new ChatRequest { Message = $"Message {turn}", ConversationId = sharedConversationId });
+        }
+
+        // Result -- the history the LLM sees never exceeds the cap, and the
+        // system prompt at index 0 survives every trim
+        historyCountsAtEachLlmCall.Should().OnlyContain(count => count <= 40);
+        (capturedChatHistory!.First().Role == AuthorRole.System).Should().BeTrue();
+        capturedChatHistory!.First().Content.Should().Contain("FleetWise AI");
+    }
+
+    [Fact]
+    public async Task ProcessMessageAsync_WhenTrimWouldOrphanToolResult_RemovesTheOrphanedToolMessage()
+    {
+        // Setup -- every turn the mocked LLM appends a tool-call assistant message
+        // and its tool result, so each turn adds 4 messages (user, tool-call,
+        // tool result, assistant). Trimming from the front eventually lands the
+        // cut between a tool-call and its result; an orphaned tool result would
+        // make OpenAI reject the whole request.
+        var secondMessageRolesAtEachLlmCall = new List<AuthorRole>();
+        _mockChatCompletionService
+            .Setup(s => s.GetChatMessageContentsAsync(
+                It.IsAny<ChatHistory>(),
+                It.IsAny<PromptExecutionSettings>(),
+                It.IsAny<Kernel>(),
+                It.IsAny<CancellationToken>()))
+            .Callback<ChatHistory, PromptExecutionSettings, Kernel, CancellationToken>(
+                (history, _, _, _) =>
+                {
+                    secondMessageRolesAtEachLlmCall.Add(history[1].Role);
+                    var functionCallItems = new ChatMessageContentItemCollection
+                    {
+                        new FunctionCallContent("get_fleet_summary")
+                    };
+                    history.Add(new ChatMessageContent(AuthorRole.Assistant, functionCallItems));
+                    history.Add(new ChatMessageContent(AuthorRole.Tool, "35 vehicles"));
+                })
+            .ReturnsAsync(
+            [
+                new(AuthorRole.Assistant, "Response")
+            ]);
+
+        var orchestrationServiceWithMockedLlm = CreateOrchestrationServiceWithMockedLlm();
+        var sharedConversationId = Guid.NewGuid().ToString();
+
+        // Act -- 15 turns at 4 messages each forces several trims past the cap
+        for (var turn = 0; turn < 15; turn++)
+        {
+            await orchestrationServiceWithMockedLlm.ProcessMessageAsync(
+                new ChatRequest { Message = $"Message {turn}", ConversationId = sharedConversationId });
+        }
+
+        // Result -- a tool result never sits directly after the system prompt
+        secondMessageRolesAtEachLlmCall.Should().NotContain(AuthorRole.Tool);
+    }
+
     // ── StreamMessageAsync ──────────────────────────────────────────
 
     [Fact]
@@ -373,16 +507,16 @@ public class ChatOrchestrationServiceTests
         };
 
         // Act
-        var receivedChunks = new List<string>();
-        await foreach (var chunk in orchestrationServiceWithMockedLlm.StreamMessageAsync(streamingRequest))
+        var receivedTextChunks = new List<string?>();
+        await foreach (var streamEvent in orchestrationServiceWithMockedLlm.StreamMessageAsync(streamingRequest))
         {
-            receivedChunks.Add(chunk);
+            receivedTextChunks.Add(streamEvent.Text);
         }
 
         // Result
-        receivedChunks.Should().HaveCount(2);
-        receivedChunks[0].Should().Be("Hello");
-        receivedChunks[1].Should().Be(" World");
+        receivedTextChunks.Should().HaveCount(2);
+        receivedTextChunks[0].Should().Be("Hello");
+        receivedTextChunks[1].Should().Be(" World");
     }
 
     [Fact]
@@ -398,15 +532,15 @@ public class ChatOrchestrationServiceTests
         };
 
         // Act
-        var receivedChunks = new List<string>();
-        await foreach (var chunk in orchestrationServiceWithMockedLlm.StreamMessageAsync(streamingRequest))
+        var receivedTextChunks = new List<string?>();
+        await foreach (var streamEvent in orchestrationServiceWithMockedLlm.StreamMessageAsync(streamingRequest))
         {
-            receivedChunks.Add(chunk);
+            receivedTextChunks.Add(streamEvent.Text);
         }
 
         // Result
-        receivedChunks.Should().HaveCount(2);
-        receivedChunks.Should().Equal("Hello", " World");
+        receivedTextChunks.Should().HaveCount(2);
+        receivedTextChunks.Should().Equal("Hello", " World");
     }
 
     [Fact]
@@ -501,21 +635,21 @@ public class ChatOrchestrationServiceTests
         };
 
         // Act
-        var receivedChunks = new List<string>();
+        var receivedTextChunks = new List<string?>();
         var streamingAction = async () =>
         {
-            await foreach (var chunk in orchestrationServiceWithMockedLlm.StreamMessageAsync(
+            await foreach (var streamEvent in orchestrationServiceWithMockedLlm.StreamMessageAsync(
                 streamingRequest, cancellationTokenSource.Token))
             {
-                receivedChunks.Add(chunk);
+                receivedTextChunks.Add(streamEvent.Text);
                 await cancellationTokenSource.CancelAsync();
             }
         };
 
         // Result -- cancellation should stop the stream after the first chunk
         await streamingAction.Should().ThrowAsync<OperationCanceledException>();
-        receivedChunks.Should().HaveCount(1);
-        receivedChunks[0].Should().Be("First chunk");
+        receivedTextChunks.Should().HaveCount(1);
+        receivedTextChunks[0].Should().Be("First chunk");
     }
 
     [Fact]
@@ -556,6 +690,76 @@ public class ChatOrchestrationServiceTests
                 It.IsAny<Kernel>(),
                 It.IsAny<CancellationToken>()),
             Times.Once);
+    }
+
+    [Fact]
+    public async Task StreamMessageAsync_WhenFunctionsCalledDuringTurn_YieldsFunctionsEventAfterText()
+    {
+        // Setup -- the mocked LLM adds a function call to history during the
+        // streaming call, mirroring SK's in-place tool-call loop mutation
+        _mockChatCompletionService
+            .Setup(s => s.GetStreamingChatMessageContentsAsync(
+                It.IsAny<ChatHistory>(),
+                It.IsAny<PromptExecutionSettings>(),
+                It.IsAny<Kernel>(),
+                It.IsAny<CancellationToken>()))
+            .Callback<ChatHistory, PromptExecutionSettings, Kernel, CancellationToken>(
+                (history, _, _, _) =>
+                {
+                    var functionCallItems = new ChatMessageContentItemCollection
+                    {
+                        new FunctionCallContent("get_fleet_summary")
+                    };
+                    history.Add(new ChatMessageContent(AuthorRole.Assistant, functionCallItems));
+                })
+            .Returns(CreateStreamingChunks("The fleet has 35 vehicles."));
+
+        var orchestrationServiceWithMockedLlm = CreateOrchestrationServiceWithMockedLlm();
+        var streamingRequestTriggeringFunctionCall = new ChatRequest
+        {
+            Message = "How many vehicles?",
+            ConversationId = Guid.NewGuid().ToString()
+        };
+
+        // Act
+        var receivedEvents = new List<ChatStreamEvent>();
+        await foreach (var streamEvent in orchestrationServiceWithMockedLlm.StreamMessageAsync(
+            streamingRequestTriggeringFunctionCall))
+        {
+            receivedEvents.Add(streamEvent);
+        }
+
+        // Result -- text chunks first, then a single end-of-turn functions event
+        receivedEvents.Should().HaveCount(2);
+        receivedEvents[0].Text.Should().Be("The fleet has 35 vehicles.");
+        receivedEvents[0].FunctionsUsed.Should().BeNull();
+        receivedEvents[1].Text.Should().BeNull();
+        receivedEvents[1].FunctionsUsed.Should().ContainSingle().Which.Should().Be("get_fleet_summary");
+    }
+
+    [Fact]
+    public async Task StreamMessageAsync_WhenNoFunctionsCalled_DoesNotYieldFunctionsEvent()
+    {
+        // Setup
+        SetupMockStreamingLlmToReturn("Hello!");
+        var orchestrationServiceWithMockedLlm = CreateOrchestrationServiceWithMockedLlm();
+        var greetingRequest = new ChatRequest
+        {
+            Message = "Hello",
+            ConversationId = Guid.NewGuid().ToString()
+        };
+
+        // Act
+        var receivedEvents = new List<ChatStreamEvent>();
+        await foreach (var streamEvent in orchestrationServiceWithMockedLlm.StreamMessageAsync(greetingRequest))
+        {
+            receivedEvents.Add(streamEvent);
+        }
+
+        // Result -- only the text chunk; no trailing functions event
+        receivedEvents.Should().HaveCount(1);
+        receivedEvents[0].Text.Should().Be("Hello!");
+        receivedEvents[0].FunctionsUsed.Should().BeNull();
     }
 
     // ── SafeStreamChunksAsync error paths ──────────────────────────
@@ -610,16 +814,16 @@ public class ChatOrchestrationServiceTests
         };
 
         // Act
-        var receivedChunks = new List<string>();
-        await foreach (var chunk in orchestrationServiceWithMockedLlm.StreamMessageAsync(streamingRequestToFailingLlm))
+        var receivedTextChunks = new List<string?>();
+        await foreach (var streamEvent in orchestrationServiceWithMockedLlm.StreamMessageAsync(streamingRequestToFailingLlm))
         {
-            receivedChunks.Add(chunk);
+            receivedTextChunks.Add(streamEvent.Text);
         }
 
         // Result
-        receivedChunks.Should().HaveCount(1);
-        receivedChunks[0].Should().Contain("An error occurred");
-        receivedChunks[0].Should().Contain("LLM service unavailable");
+        receivedTextChunks.Should().HaveCount(1);
+        receivedTextChunks[0].Should().Contain("An error occurred");
+        receivedTextChunks[0].Should().Contain("LLM service unavailable");
     }
 
     [Fact]
@@ -642,17 +846,17 @@ public class ChatOrchestrationServiceTests
         };
 
         // Act
-        var receivedChunks = new List<string>();
-        await foreach (var chunk in orchestrationServiceWithMockedLlm.StreamMessageAsync(streamingRequestThatFailsMidStream))
+        var receivedTextChunks = new List<string?>();
+        await foreach (var streamEvent in orchestrationServiceWithMockedLlm.StreamMessageAsync(streamingRequestThatFailsMidStream))
         {
-            receivedChunks.Add(chunk);
+            receivedTextChunks.Add(streamEvent.Text);
         }
 
         // Result
-        receivedChunks.Should().HaveCount(2);
-        receivedChunks[0].Should().Be("Partial response");
-        receivedChunks[1].Should().Contain("An error occurred mid-stream");
-        receivedChunks[1].Should().Contain("Connection lost mid-stream");
+        receivedTextChunks.Should().HaveCount(2);
+        receivedTextChunks[0].Should().Be("Partial response");
+        receivedTextChunks[1].Should().Contain("An error occurred mid-stream");
+        receivedTextChunks[1].Should().Contain("Connection lost mid-stream");
     }
 
     private static async IAsyncEnumerable<StreamingChatMessageContent> CreateStreamingChunksThenThrow()

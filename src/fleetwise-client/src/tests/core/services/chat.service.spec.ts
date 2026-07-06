@@ -3,7 +3,7 @@ import { of } from 'rxjs';
 import { ChatService } from '../../../app/core/services/chat.service';
 import { ApiService } from '../../../app/core/services/api.service';
 import { createMockSSEResponse } from '../../helpers/mock-data.factory';
-import { ChatResponse } from '../../../app/core/models/chat-message.model';
+import { ChatResponse, ChatStreamEvent } from '../../../app/core/models/chat-message.model';
 import { environment } from '../../../environments/environment';
 
 describe('ChatService', () => {
@@ -87,7 +87,7 @@ describe('ChatService', () => {
         });
     });
 
-    it('streamMessage_WhenDataLinesReceived_EmitsEachChunk', (done: DoneFn) => {
+    it('streamMessage_WhenDataLinesReceived_EmitsEachChunkAsTextEvent', (done: DoneFn) => {
         // Setup
         globalThis.fetch = jasmine
             .createSpy('fetch')
@@ -96,14 +96,14 @@ describe('ChatService', () => {
                     createMockSSEResponse(['data: hello\n\ndata: world\n\ndata: [DONE]\n\n'])
                 )
             );
-        const receivedChunks: string[] = [];
+        const receivedEvents: ChatStreamEvent[] = [];
 
         // Act
         service.streamMessage({ message: 'test' }).subscribe({
-            next: (chunk) => receivedChunks.push(chunk),
+            next: (event) => receivedEvents.push(event),
             complete: () => {
                 // Result
-                expect(receivedChunks).toEqual(['hello', 'world']);
+                expect(receivedEvents).toEqual([{ text: 'hello' }, { text: 'world' }]);
                 done();
             },
         });
@@ -118,29 +118,29 @@ describe('ChatService', () => {
             .and.returnValue(
                 Promise.resolve(
                     createMockSSEResponse([
-                        'data: Public Works:\\n| Asset | Year |\\n|---|---|\n\ndata: [DONE]\n\n',
+                        'data: Public Works:\\r\\n| Asset | Year |\\n|---|---|\n\ndata: [DONE]\n\n',
                     ])
                 )
             );
-        const receivedChunks: string[] = [];
+        const receivedEvents: ChatStreamEvent[] = [];
 
         // Act
         service.streamMessage({ message: 'test' }).subscribe({
-            next: (chunk) => receivedChunks.push(chunk),
+            next: (event) => receivedEvents.push(event),
             complete: () => {
-                // Result -- literal `\n` (two chars) round-trips back to a
-                // real newline character.
-                expect(receivedChunks).toEqual(['Public Works:\n| Asset | Year |\n|---|---|']);
+                // Result -- escaped `\r` and `\n` round-trip back to real
+                // carriage-return and newline characters.
+                expect(receivedEvents).toEqual([
+                    { text: 'Public Works:\r\n| Asset | Year |\n|---|---|' },
+                ]);
                 done();
             },
         });
     });
 
-    it('streamMessage_WhenDataContainsEscapedBackslashes_DecodesAfterNewlinesSoNoDoubleUnescape', (done: DoneFn) => {
-        // Setup -- if the model emits literal `\n` (backslash + n) in a code
-        // block, the encoder doubles the backslash so the wire `\\n` decodes
-        // back to `\n` (two chars), not a newline. Order matters: decode
-        // `\\` last.
+    it('streamMessage_WhenDataContainsEscapedBackslashes_DecodesThemInOnePass', (done: DoneFn) => {
+        // Setup -- the encoder doubles every backslash the model emits, so the
+        // wire `\\` decodes back to a single `\`.
         globalThis.fetch = jasmine
             .createSpy('fetch')
             .and.returnValue(
@@ -148,14 +148,86 @@ describe('ChatService', () => {
                     createMockSSEResponse(['data: path: C:\\\\temp\n\ndata: [DONE]\n\n'])
                 )
             );
-        const receivedChunks: string[] = [];
+        const receivedEvents: ChatStreamEvent[] = [];
 
         // Act
         service.streamMessage({ message: 'test' }).subscribe({
-            next: (chunk) => receivedChunks.push(chunk),
+            next: (event) => receivedEvents.push(event),
             complete: () => {
                 // Result
-                expect(receivedChunks).toEqual(['path: C:\\temp']);
+                expect(receivedEvents).toEqual([{ text: 'path: C:\\temp' }]);
+                done();
+            },
+        });
+    });
+
+    it('streamMessage_WhenModelEmitsLiteralBackslashN_DoesNotDecodeItAsNewline', (done: DoneFn) => {
+        // Setup -- regression for the sequential-replace decode bug: a model
+        // emitting the two characters `\` + `n` (common in code blocks) is
+        // encoded on the wire as `\\n`. A sequential decode that handles `\n`
+        // before `\\` corrupts this into a backslash plus a real newline; the
+        // single-pass decoder must return the original two characters.
+        globalThis.fetch = jasmine
+            .createSpy('fetch')
+            .and.returnValue(
+                Promise.resolve(
+                    createMockSSEResponse(['data: use \\\\n for newlines\n\ndata: [DONE]\n\n'])
+                )
+            );
+        const receivedEvents: ChatStreamEvent[] = [];
+
+        // Act
+        service.streamMessage({ message: 'test' }).subscribe({
+            next: (event) => receivedEvents.push(event),
+            complete: () => {
+                // Result -- `\n` survives as two characters, not a newline
+                expect(receivedEvents).toEqual([{ text: 'use \\n for newlines' }]);
+                done();
+            },
+        });
+    });
+
+    it('streamMessage_WhenFunctionsEventReceived_EmitsFunctionsUsedEvent', (done: DoneFn) => {
+        // Setup -- the server ends a turn with a named `functions` SSE event
+        // carrying a JSON array of the kernel functions the LLM called.
+        globalThis.fetch = jasmine
+            .createSpy('fetch')
+            .and.returnValue(
+                Promise.resolve(
+                    createMockSSEResponse([
+                        'data: The fleet has 35 vehicles.\n\n' +
+                            'event: functions\ndata: ["get_fleet_summary"]\n\n' +
+                            'data: [DONE]\n\n',
+                    ])
+                )
+            );
+        const receivedEvents: ChatStreamEvent[] = [];
+
+        // Act
+        service.streamMessage({ message: 'test' }).subscribe({
+            next: (event) => receivedEvents.push(event),
+            complete: () => {
+                // Result -- text event first, then the functions metadata event
+                expect(receivedEvents).toEqual([
+                    { text: 'The fleet has 35 vehicles.' },
+                    { functionsUsed: ['get_fleet_summary'] },
+                ]);
+                done();
+            },
+        });
+    });
+
+    it('streamMessage_WhenResponseNotOk_EmitsError', (done: DoneFn) => {
+        // Setup -- a 4xx/5xx must surface as an error, not silently complete
+        // with an empty assistant message.
+        globalThis.fetch = jasmine
+            .createSpy('fetch')
+            .and.returnValue(Promise.resolve(new Response('boom', { status: 500 })));
+
+        // Act & Result
+        service.streamMessage({ message: 'test' }).subscribe({
+            error: (err: Error) => {
+                expect(err.message).toBe('Request failed: HTTP 500');
                 done();
             },
         });

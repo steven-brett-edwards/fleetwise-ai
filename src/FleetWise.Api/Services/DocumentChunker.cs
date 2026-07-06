@@ -19,11 +19,11 @@ public static class DocumentChunker
         var chunks = new List<string>();
         var sections = content.Split("\n## ", StringSplitOptions.RemoveEmptyEntries);
 
-        foreach (var section in sections)
+        for (var i = 0; i < sections.Length; i++)
         {
             // Re-add the heading prefix that was removed by split (except for the first section
             // which starts with the # title, not ##)
-            var text = section == sections[0] ? section.Trim() : $"## {section.Trim()}";
+            var text = i == 0 ? sections[i].Trim() : $"## {sections[i].Trim()}";
 
             if (text.Length <= MaxChunkLength)
             {
