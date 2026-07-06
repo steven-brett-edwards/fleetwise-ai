@@ -25,6 +25,14 @@
                             class="message-content markdown-body"
                             [data]="msg.content"
                         ></markdown>
+                        @if (msg.functionsUsed?.length) {
+                            <div class="functions-used" aria-label="Data sources queried">
+                                <mat-icon inline>build</mat-icon>
+                                @for (fn of msg.functionsUsed; track fn) {
+                                    <span class="function-chip">{{ fn }}</span>
+                                }
+                            </div>
+                        }
                     } @else {
                         <div class="message-content">{{ msg.content }}</div>
                     }

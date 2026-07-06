@@ -1,13 +1,16 @@
-using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using FleetWise.Api.Models;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.SemanticKernel;
 using Microsoft.SemanticKernel.ChatCompletion;
 using Microsoft.SemanticKernel.Connectors.OpenAI;
 
 namespace FleetWise.Api.Services;
 
-public class ChatOrchestrationService(Kernel kernel, ILogger<ChatOrchestrationService> logger) : IChatOrchestrationService
+public class ChatOrchestrationService(
+    Kernel kernel,
+    IMemoryCache conversationCache,
+    ILogger<ChatOrchestrationService> logger) : IChatOrchestrationService
 {
     private const string BaseSystemPrompt =
         """
@@ -35,9 +38,12 @@ public class ChatOrchestrationService(Kernel kernel, ILogger<ChatOrchestrationSe
 
     private const string DocumentSearchPluginName = "DocumentSearch";
 
-    // Conversation state -- keyed by conversation ID, holds the full chat history
-    // so follow-up questions like "Which of those are diesel?" work correctly.
-    private static readonly ConcurrentDictionary<string, ChatHistory> Conversations = new();
+    // Bounds for conversation state on a public demo instance: abandoned
+    // conversations expire from the cache, and each history is trimmed so
+    // memory and per-turn token cost can't grow without limit.
+    // ponytail: count-based trim; switch to token budgeting if context overflows matter
+    private const int MaxHistoryMessages = 40;
+    private static readonly TimeSpan ConversationLifetime = TimeSpan.FromMinutes(30);
 
     private string BuildSystemPrompt()
     {
@@ -47,17 +53,63 @@ public class ChatOrchestrationService(Kernel kernel, ILogger<ChatOrchestrationSe
             : BaseSystemPrompt;
     }
 
+    // Conversation state -- keyed by conversation ID with sliding expiration,
+    // holds the full chat history so follow-up questions like "Which of those
+    // are diesel?" work correctly.
+    private ChatHistory GetOrCreateHistory(string conversationId)
+    {
+        return conversationCache.GetOrCreate($"conversation:{conversationId}", entry =>
+        {
+            entry.SlidingExpiration = ConversationLifetime;
+            var history = new ChatHistory();
+            history.AddSystemMessage(BuildSystemPrompt());
+            return history;
+        })!;
+    }
+
+    /// <summary>
+    /// Drops the oldest turns once the history exceeds <see cref="MaxHistoryMessages"/>.
+    /// The system prompt at index 0 is always kept, and trimming never leaves an
+    /// orphaned tool-result message at the front -- OpenAI rejects a `tool` message
+    /// whose preceding assistant tool-calls message is missing.
+    /// </summary>
+    private static void TrimHistory(ChatHistory history)
+    {
+        while (history.Count > MaxHistoryMessages)
+        {
+            history.RemoveAt(1);
+        }
+
+        // TrimHistory runs right after the user message is appended, so index 1
+        // always exists and the final message is never a tool result -- this
+        // loop is guaranteed to terminate before running off the end.
+        while (history[1].Role == AuthorRole.Tool)
+        {
+            history.RemoveAt(1);
+        }
+    }
+
+    // Extracts which functions the LLM called during the current turn by inspecting
+    // the FunctionCallContent items SK appended to the history after `turnStartIndex`
+    // (messages before that index belong to earlier turns).
+    private static List<string> ExtractFunctionsUsedSince(ChatHistory history, int turnStartIndex)
+    {
+        return history
+            .Skip(turnStartIndex)
+            .SelectMany(m => m.Items.OfType<FunctionCallContent>())
+            .Select(fc => fc.FunctionName)
+            .Distinct()
+            .ToList();
+    }
+
     public async Task<ChatResponse> ProcessMessageAsync(ChatRequest request)
     {
         var conversationId = request.ConversationId ?? Guid.NewGuid().ToString();
-        var history = Conversations.GetOrAdd(conversationId, _ =>
-        {
-            var h = new ChatHistory();
-            h.AddSystemMessage(BuildSystemPrompt());
-            return h;
-        });
+        var history = GetOrCreateHistory(conversationId);
 
         history.AddUserMessage(request.Message);
+        TrimHistory(history);
+        var turnStartIndex = history.Count;
 
         var chatCompletionService = kernel.GetRequiredService<IChatCompletionService>();
         var executionSettings = new OpenAIPromptExecutionSettings
@@ -74,13 +126,7 @@ public class ChatOrchestrationService(Kernel kernel, ILogger<ChatOrchestrationSe
 
         history.AddAssistantMessage(response.Content ?? string.Empty);
 
-        // Extract which functions the LLM called during this turn by inspecting
-        // the chat history for FunctionCallContent items added by SK.
-        var functionsUsed = history
-            .SelectMany(m => m.Items.OfType<FunctionCallContent>())
-            .Select(fc => fc.FunctionName)
-            .Distinct()
-            .ToList();
+        var functionsUsed = ExtractFunctionsUsedSince(history, turnStartIndex);
 
         logger.LogInformation("Conversation {ConversationId}: used functions [{Functions}]",
             conversationId, string.Join(", ", functionsUsed));
@@ -93,19 +139,16 @@ public class ChatOrchestrationService(Kernel kernel, ILogger<ChatOrchestrationSe
         };
     }
 
-    public async IAsyncEnumerable<string> StreamMessageAsync(
+    public async IAsyncEnumerable<ChatStreamEvent> StreamMessageAsync(
         ChatRequest request,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var conversationId = request.ConversationId ?? Guid.NewGuid().ToString();
-        var history = Conversations.GetOrAdd(conversationId, _ =>
-        {
-            var h = new ChatHistory();
-            h.AddSystemMessage(BuildSystemPrompt());
-            return h;
-        });
+        var history = GetOrCreateHistory(conversationId);
 
         history.AddUserMessage(request.Message);
+        TrimHistory(history);
+        var turnStartIndex = history.Count;
 
         var chatCompletionService = kernel.GetRequiredService<IChatCompletionService>();
         var executionSettings = new OpenAIPromptExecutionSettings
@@ -130,12 +173,23 @@ public class ChatOrchestrationService(Kernel kernel, ILogger<ChatOrchestrationSe
         await foreach (var chunk in chunks.WithCancellation(cancellationToken))
         {
             fullResponse.Append(chunk);
-            yield return chunk;
+            yield return new ChatStreamEvent(Text: chunk);
         }
 
         if (fullResponse.Length > 0)
         {
             history.AddAssistantMessage(fullResponse.ToString());
+        }
+
+        // End-of-turn metadata: which kernel functions the LLM called. SK added
+        // the FunctionCallContent items to `history` during the tool-call loop,
+        // so they sit after turnStartIndex.
+        var functionsUsed = ExtractFunctionsUsedSince(history, turnStartIndex);
+        if (functionsUsed.Count > 0)
+        {
+            logger.LogInformation("Conversation {ConversationId}: used functions [{Functions}]",
+                conversationId, string.Join(", ", functionsUsed));
+            yield return new ChatStreamEvent(FunctionsUsed: functionsUsed);
         }
     }
 

@@ -6,13 +6,13 @@
 
 **Live demo:** [fleetwise-frontend.onrender.com](https://fleetwise-frontend.onrender.com) — free-tier Render, so the first request after a quiet period takes ~30s to cold-start.
 
-![FleetWise AI chat demo](docs/screenshots/chat-demo.gif)
-
 <!--
-To record the GIF: open the app at http://localhost:4200/chat and capture
-~15 seconds of a streamed response with a tool like LICEcap, Kap, or
-`ffmpeg`. Save it as `docs/screenshots/chat-demo.gif` and it will render
-above.
+Demo GIF pending. To record it: open the app at http://localhost:4200/chat
+and capture ~15 seconds of a streamed response with a tool like LICEcap,
+Kap, or `ffmpeg`. Save it as `docs/screenshots/chat-demo.gif` and restore
+the image tag below.
+
+![FleetWise AI chat demo](docs/screenshots/chat-demo.gif)
 -->
 
 ## What is This?
@@ -77,14 +77,16 @@ This project is under active development.
 - [x] Sync and streaming (SSE) chat endpoints
 - [x] Provider-swap architecture (Ollama / Azure OpenAI / OpenAI via config)
 - [x] RAG pipeline with fleet management documentation (vector embeddings + semantic search)
-- [x] 91 API unit tests with 100% coverage on all API components
-- [x] 5 infrastructure integration tests against real SQLite (catches EF-provider translation bugs the in-memory provider misses)
+- [x] Backend unit tests with 100% line and branch coverage on all instrumented assemblies
+- [x] Infrastructure integration tests against real SQLite (catches EF-provider translation bugs the in-memory provider misses)
+- [x] Per-IP rate limiting and message-length caps on the chat endpoints
 - [x] Angular chat UI with SSE streaming responses
+- [x] Tool-call transparency: assistant messages show which kernel functions were queried
 - [x] Dashboard with fleet summary, overdue/upcoming maintenance
 - [x] Vehicle list and detail views with filtering
 - [x] Work order list and detail views
 - [x] Mobile responsive layout (sidenav, dashboard grid, chat bubbles, list filter bars)
-- [x] Frontend unit tests (128 tests, 100% coverage on services + components)
+- [x] Frontend unit tests (100% coverage on services + components)
 - [x] CI/CD pipeline (GitHub Actions: parallel backend + frontend jobs with coverage)
 - [x] Deployed to Render (OpenAI-backed hosted demo with live RAG over fleet SOPs)
 

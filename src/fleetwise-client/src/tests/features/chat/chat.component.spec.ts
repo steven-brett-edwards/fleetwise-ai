@@ -3,7 +3,7 @@ import { NO_ERRORS_SCHEMA, ElementRef } from '@angular/core';
 import { Subject } from 'rxjs';
 import { ChatComponent } from '../../../app/features/chat/chat.component';
 import { ChatService } from '../../../app/core/services/chat.service';
-import { ChatMessage } from '../../../app/core/models/chat-message.model';
+import { ChatMessage, ChatStreamEvent } from '../../../app/core/models/chat-message.model';
 
 describe('ChatComponent', () => {
     let component: ChatComponent;
@@ -13,10 +13,10 @@ describe('ChatComponent', () => {
         streamMessage: jasmine.Spy;
         sendMessage: jasmine.Spy;
     };
-    let streamSubject: Subject<string>;
+    let streamSubject: Subject<ChatStreamEvent>;
 
     beforeEach(() => {
-        streamSubject = new Subject<string>();
+        streamSubject = new Subject<ChatStreamEvent>();
         mockChatService = {
             messages: [],
             conversationId: 'test-conversation-id',
@@ -142,13 +142,30 @@ describe('ChatComponent', () => {
         component.send();
 
         // Act
-        streamSubject.next('There are ');
-        streamSubject.next('35 vehicles');
+        streamSubject.next({ text: 'There are ' });
+        streamSubject.next({ text: '35 vehicles' });
         tick();
 
         // Result
         const assistantMessageContent = mockChatService.messages[1].content;
         expect(assistantMessageContent).toBe('There are 35 vehicles');
+    }));
+
+    it('send_WhenFunctionsUsedEventReceived_AttachesFunctionsToAssistantMessage', fakeAsync(() => {
+        // Setup
+        component.userInput = 'How many vehicles?';
+        component.send();
+
+        // Act -- text chunks stream first, then the end-of-turn functions event
+        streamSubject.next({ text: 'There are 35 vehicles' });
+        streamSubject.next({ functionsUsed: ['get_fleet_summary'] });
+        tick();
+
+        // Result -- the assistant message carries both the text and the
+        // functions the LLM called, and the text is untouched by the event
+        const assistantMessage = mockChatService.messages[1];
+        expect(assistantMessage.content).toBe('There are 35 vehicles');
+        expect(assistantMessage.functionsUsed).toEqual(['get_fleet_summary']);
     }));
 
     it('send_WhenStreamCompletes_SetsStreamingFalse', () => {

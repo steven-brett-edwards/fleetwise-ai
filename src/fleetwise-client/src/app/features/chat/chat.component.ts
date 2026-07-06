@@ -65,8 +65,12 @@ export class ChatComponent implements AfterViewInit {
         this.chatService
             .streamMessage({ message, conversationId: this.chatService.conversationId })
             .subscribe({
-                next: (chunk) => {
-                    assistantMessage.content += chunk;
+                next: (event) => {
+                    if ('text' in event) {
+                        assistantMessage.content += event.text;
+                    } else {
+                        assistantMessage.functionsUsed = event.functionsUsed;
+                    }
                     this.scrollToBottom();
                 },
                 error: () => {

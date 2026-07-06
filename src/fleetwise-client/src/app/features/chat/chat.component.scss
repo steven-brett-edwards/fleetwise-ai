@@ -89,6 +89,32 @@
     }
 }
 
+// Tool-call transparency: which kernel functions the assistant queried to
+// produce this answer, rendered as small chips under the message text.
+.functions-used {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(0, 0, 0, 0.08);
+    color: rgba(0, 0, 0, 0.45);
+
+    mat-icon {
+        font-size: 14px;
+    }
+}
+
+.function-chip {
+    font-family: 'SF Mono', Menlo, Consolas, monospace;
+    font-size: 0.72em;
+    background: rgba(21, 101, 192, 0.08);
+    color: #1565c0;
+    padding: 2px 8px;
+    border-radius: 10px;
+}
+
 // Styles applied to the rendered Markdown inside an assistant bubble.
 // Scoped to .markdown-body so user bubbles (plain text) and the welcome
 // area aren't affected.
